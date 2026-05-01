@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""
+memorize_next_line.py
+
+Poetry memorization trainer focused on natural recall:
+
+    known line  ->  next line
+
+Files:
+    poem.txt
+        The poem/passage to memorize.
+        Put it in the same folder as this script.
+
+Modes:
+1. Initial exploration:
+   Shows the text in natural order as overlapping pairs:
+       line 1
+       line 1 -> line 2
+       line 2 -> line 3
+       ...
+   This is for first familiarization, not testing.
+
+2. Recognition:
+   Shows a known line and asks you to choose the next line.
+   Empty answer means "I do not know"; the correct pair is displayed.
+
+3. Recall due transitions:
+   Shows a known line and asks you to type the next line.
+
+4. Recall all transitions.
+
+5. Full recitation.
+
+Run:
+    python3 memorize_next_line.py
+
+Reset progress:
+    python3 memorize_next_line.py --reset
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import random
+import re
+import string
+import unicodedata
+from dataclasses import dataclass, asdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Dict, List
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+POEM_PATH = SCRIPT_DIR / "poem.txt"
+STATE_PATH = SCRIPT_DIR / ".memorize_next_line_state.json"
+
+
+@dataclass
+class TransitionState:
+    due: str
+    interval_days: float = 0.0
+    correct_streak: int = 0
+    attempts: int = 0
+    correct: int = 0
+    recognition_correct: int = 0
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def parse_time(s: str) -> datetime:
+    return datetime.fromisoformat(s)
+
+
+def load_poem() -> List[str]:
+    if not POEM_PATH.exists():
+        raise FileNotFoundError(
+            f"Could not find {POEM_PATH}.\n"
+            "Create a file called poem.txt in the same folder as this script."
+        )
+
+    return [
+        line.strip()
+        for line in POEM_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def transition_indices(lines: List[str]) -> List[int]:
+    """
+    Transition index means:
+        -1 -> first line
+         0 -> line after lines[0]
+         1 -> line after lines[1]
+         ...
+    """
+    return list(range(-1, len(lines) - 1))
+
+
+def transition_key(prev_idx: int) -> str:
+    return str(prev_idx)
+
+
+def target_index(prev_idx: int) -> int:
+    return prev_idx + 1
+
+
+def cue_text(lines: List[str], prev_idx: int) -> str:
+    if prev_idx == -1:
+        return "[Beginning of the poem]"
+    return lines[prev_idx]
+
+
+def target_text(lines: List[str], prev_idx: int) -> str:
+    return lines[target_index(prev_idx)]
+
+
+def load_state(lines: List[str]) -> Dict[str, TransitionState]:
+    if not STATE_PATH.exists():
+        return {
+            transition_key(i): TransitionState(due=now_iso())
+            for i in transition_indices(lines)
+        }
+
+    raw = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    state = {k: TransitionState(**v) for k, v in raw.items()}
+
+    for i in transition_indices(lines):
+        state.setdefault(transition_key(i), TransitionState(due=now_iso()))
+
+    return state
+
+
+def save_state(state: Dict[str, TransitionState]) -> None:
+    raw = {k: asdict(v) for k, v in state.items()}
+    STATE_PATH.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+
+def normalize(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s)
+    s = s.lower().replace("’", "'")
+    s = re.sub(r"[^\w\s'-]", "", s, flags=re.UNICODE)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def similarity(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, normalize(a), normalize(b)).ratio()
+
+
+def first_letter_hint(line: str) -> str:
+    words = line.split()
+    hinted = []
+
+    for word in words:
+        match = re.match(r"^([\w’'-]+)([^\w\s]*)$", word, flags=re.UNICODE)
+        if not match:
+            hinted.append(word)
+            continue
+
+        body, punct = match.groups()
+        hinted.append(body[0] + punct)
+
+    return " ".join(hinted)
+
+
+def masked_hint(line: str, reveal_ratio: float = 0.35) -> str:
+    words = line.split()
+    word_indices = [
+        i for i, w in enumerate(words)
+        if re.search(r"\w", w, flags=re.UNICODE)
+    ]
+
+    if not word_indices:
+        return line
+
+    reveal_count = max(1, int(len(word_indices) * reveal_ratio))
+    revealed = set(random.sample(word_indices, min(reveal_count, len(word_indices))))
+
+    out = []
+    for i, word in enumerate(words):
+        if i in revealed:
+            out.append(word)
+        else:
+            match = re.match(r"^([\w’'-]+)([^\w\s]*)$", word, flags=re.UNICODE)
+            if match:
+                body, punct = match.groups()
+                out.append("_" * max(2, len(body)) + punct)
+            else:
+                out.append(word)
+
+    return " ".join(out)
+
+
+def update_recall_schedule(st: TransitionState, score: float) -> None:
+    st.attempts += 1
+
+    if score >= 0.92:
+        st.correct += 1
+        st.correct_streak += 1
+
+        if st.correct_streak == 1:
+            st.interval_days = 0.25
+        elif st.correct_streak == 2:
+            st.interval_days = 1
+        elif st.correct_streak == 3:
+            st.interval_days = 3
+        elif st.correct_streak == 4:
+            st.interval_days = 7
+        else:
+            st.interval_days = min(st.interval_days * 2.2, 45)
+
+    elif score >= 0.75:
+        st.correct_streak = 0
+        st.interval_days = 0.08
+    else:
+        st.correct_streak = 0
+        st.interval_days = 0.02
+
+    st.due = (datetime.now() + timedelta(days=st.interval_days)).isoformat(timespec="seconds")
+
+
+def update_recognition_schedule(st: TransitionState, correct: bool) -> None:
+    st.attempts += 1
+
+    if correct:
+        st.recognition_correct += 1
+        st.interval_days = max(st.interval_days, 0.04)
+        st.due = (datetime.now() + timedelta(days=st.interval_days)).isoformat(timespec="seconds")
+    else:
+        st.correct_streak = 0
+        st.interval_days = 0.0
+        st.due = now_iso()
+
+
+def print_pair(known: str, asked: str) -> None:
+    print("\nKnown:")
+    print(f"  {known}")
+    print("Next:")
+    print(f"  {asked}")
+
+
+def print_cue(lines: List[str], prev_idx: int) -> None:
+    print("\nKnown:")
+    print(f"  {cue_text(lines, prev_idx)}")
+
+
+def print_answer(lines: List[str], prev_idx: int) -> None:
+    print("Next:")
+    print(f"  {target_text(lines, prev_idx)}")
+
+
+def initial_exploration(lines: List[str]) -> None:
+    """
+    First phase for newcomers.
+
+    Starts with the first line alone.
+    Then each Enter displays an overlapping previous/next pair:
+        line 1 -> line 2
+        line 2 -> line 3
+        line 3 -> line 4
+        ...
+    """
+    print("\nInitial exploration")
+    print("Just read. Press Enter to advance.")
+    print("This phase is for familiarization, not testing.\n")
+
+    if not lines:
+        print("The poem is empty.")
+        return
+
+    print("First line:")
+    print(f"  {lines[0]}")
+
+    for i in range(len(lines) - 1):
+        cmd = input("\nPress Enter for the next pair. /quit exits: ").strip()
+        if cmd == "/quit":
+            return
+
+        print_pair(lines[i], lines[i + 1])
+
+    input("\nEnd of poem. Press Enter to return to the menu.")
+
+
+def choose_transition_order(
+    lines: List[str],
+    state: Dict[str, TransitionState],
+    due_only: bool,
+) -> List[int]:
+    all_indices = transition_indices(lines)
+
+    if not due_only:
+        random.shuffle(all_indices)
+        return all_indices
+
+    due = [
+        i for i in all_indices
+        if parse_time(state[transition_key(i)].due) <= datetime.now()
+    ]
+
+    if due:
+        random.shuffle(due)
+        return due
+
+    soonest = min(parse_time(st.due) for st in state.values())
+    print(f"\nNo transitions are due now. Next due: {soonest.strftime('%Y-%m-%d %H:%M')}")
+    return []
+
+
+def recognition_session(lines: List[str], state: Dict[str, TransitionState]) -> None:
+    print("\nRecognition mode")
+    print("Choose the line that comes next.")
+    print("Empty answer = I do not know; the correct pair will be shown.")
+    print("Commands: /quit exits.")
+
+    order = choose_transition_order(lines, state, due_only=False)
+
+    for prev_idx in order:
+        target_idx = target_index(prev_idx)
+        target = lines[target_idx]
+        known = cue_text(lines, prev_idx)
+
+        distractor_indices = [i for i in range(len(lines)) if i != target_idx]
+        distractors = random.sample(distractor_indices, k=min(3, len(distractor_indices)))
+
+        choice_indices = distractors + [target_idx]
+        random.shuffle(choice_indices)
+
+        print_cue(lines, prev_idx)
+        print("\nWhat comes next?\n")
+
+        labels = string.ascii_uppercase
+        for label, idx in zip(labels, choice_indices):
+            print(f"  {label}. {lines[idx]}")
+
+        answer = input("\nYour choice: ").strip().upper()
+
+        if answer == "/QUIT":
+            save_state(state)
+            return
+
+        if answer == "":
+            print("\nNo problem. Read the correct pair:")
+            print_pair(known, target)
+            update_recognition_schedule(state[transition_key(prev_idx)], correct=False)
+            save_state(state)
+            continue
+
+        if answer not in labels[:len(choice_indices)]:
+            print("Invalid choice. Moving on.")
+            update_recognition_schedule(state[transition_key(prev_idx)], correct=False)
+            save_state(state)
+            continue
+
+        chosen_idx = choice_indices[labels.index(answer)]
+        correct = chosen_idx == target_idx
+
+        if correct:
+            print("✓ Correct.")
+        else:
+            print("✗ Not quite. Read the correct pair:")
+            print_pair(known, target)
+
+        update_recognition_schedule(state[transition_key(prev_idx)], correct)
+        save_state(state)
+
+
+def ask_next_line(
+    lines: List[str],
+    state: Dict[str, TransitionState],
+    prev_idx: int,
+) -> bool:
+    target = target_text(lines, prev_idx)
+
+    print_cue(lines, prev_idx)
+    print("\nType the next line.")
+    print("Commands: /hint, /mask, /show, /quit")
+
+    while True:
+        answer = input("> ").rstrip()
+
+        if answer == "/quit":
+            raise KeyboardInterrupt
+
+        if answer == "/hint":
+            print(first_letter_hint(target))
+            continue
+
+        if answer == "/mask":
+            print(masked_hint(target))
+            continue
+
+        if answer == "/show":
+            print_answer(lines, prev_idx)
+            score = 0.0
+            break
+
+        score = similarity(answer, target)
+
+        if score >= 0.92:
+            print(f"✓ Correct enough. Similarity: {score:.0%}")
+            break
+
+        print(f"Not yet. Similarity: {score:.0%}")
+        print("Try again, or use /hint, /mask, /show.")
+
+    update_recall_schedule(state[transition_key(prev_idx)], score)
+    save_state(state)
+
+    return score >= 0.92
+
+
+def recall_session(
+    lines: List[str],
+    state: Dict[str, TransitionState],
+    due_only: bool,
+) -> None:
+    if due_only:
+        print("\nRecall due transitions")
+    else:
+        print("\nRecall all transitions")
+
+    order = choose_transition_order(lines, state, due_only=due_only)
+
+    for prev_idx in order:
+        ask_next_line(lines, state, prev_idx)
+
+
+def full_recitation(lines: List[str], state: Dict[str, TransitionState]) -> None:
+    print("\nFull recitation")
+    print("Type the whole passage from memory.")
+    print("Finish with an empty line.")
+
+    typed_lines = []
+
+    while True:
+        s = input()
+        if s == "":
+            break
+        typed_lines.append(s.rstrip())
+
+    print("\nFeedback:")
+
+    max_len = max(len(lines), len(typed_lines))
+    total = 0.0
+
+    for i in range(max_len):
+        expected = lines[i] if i < len(lines) else ""
+        given = typed_lines[i] if i < len(typed_lines) else ""
+
+        if not expected:
+            print("\nExtra line:")
+            print(f"  {given}")
+            continue
+
+        score = similarity(given, expected)
+        total += score
+
+        mark = "✓" if score >= 0.92 else "✗"
+
+        print(f"\n{mark} Expected:")
+        print(f"  {expected}")
+        print("You wrote:")
+        print(f"  {given}")
+        print(f"Similarity: {score:.0%}")
+
+        prev_idx = i - 1
+        update_recall_schedule(state[transition_key(prev_idx)], score)
+
+    save_state(state)
+
+    if lines:
+        print(f"\nAverage similarity: {total / len(lines):.0%}")
+
+
+def show_status(lines: List[str], state: Dict[str, TransitionState]) -> None:
+    print("\nStatus by transition")
+    print("This tracks known-line → next-line recall.\n")
+
+    print(f"{'Known line':<42} {'Streak':>6} {'Attempts':>8} {'Due'}")
+    print("-" * 78)
+
+    for prev_idx in transition_indices(lines):
+        st = state[transition_key(prev_idx)]
+        cue = cue_text(lines, prev_idx)
+        cue_short = cue if len(cue) <= 39 else cue[:36] + "..."
+        due = parse_time(st.due).strftime("%Y-%m-%d %H:%M")
+
+        print(
+            f"{cue_short:<42} "
+            f"{st.correct_streak:>6} "
+            f"{st.attempts:>8} "
+            f"{due}"
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reset", action="store_true", help="Delete saved progress.")
+    args = parser.parse_args()
+
+    if args.reset and STATE_PATH.exists():
+        STATE_PATH.unlink()
+        print("Progress reset.")
+
+    lines = load_poem()
+
+    if not lines:
+        print("poem.txt is empty.")
+        return
+
+    state = load_state(lines)
+
+    while True:
+        print("\n=== Poetry Memorization Trainer ===")
+        print("1. Initial exploration: read overlapping line pairs")
+        print("2. Recognition: choose the next line")
+        print("3. Recall due transitions")
+        print("4. Recall all transitions")
+        print("5. Full recitation")
+        print("6. Show status")
+        print("7. Quit")
+
+        choice = input("> ").strip()
+
+        try:
+            if choice == "1":
+                initial_exploration(lines)
+            elif choice == "2":
+                recognition_session(lines, state)
+            elif choice == "3":
+                recall_session(lines, state, due_only=True)
+            elif choice == "4":
+                recall_session(lines, state, due_only=False)
+            elif choice == "5":
+                full_recitation(lines, state)
+            elif choice == "6":
+                show_status(lines, state)
+            elif choice == "7":
+                save_state(state)
+                print("Saved.")
+                break
+            else:
+                print("Choose 1–7.")
+        except KeyboardInterrupt:
+            save_state(state)
+            print("\nSaved.")
+            break
+
+
+if __name__ == "__main__":
+    main()
